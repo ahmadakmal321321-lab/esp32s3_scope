@@ -501,4 +501,258 @@ async function loadCal(){
   trigv.value=d.trigv; mute.checked=d.mute; latch.checked=d.latch;
 }
 async function saveCal(){
-  let q=`/cal_set?b=${cb.value}&sh=${csh.value}&sl=${csl.value}&g1=${g1.value}&o1=${o1.value}&g2=${g2.value}&o2=${o2.v
+  let q=`/cal_set?b=${cb.value}&sh=${csh.value}&sl=${csl.value}&g1=${g1.value}&o1=${o1.value}&g2=${g2.value}&o2=${o2.value}&g3=${g3.value}&o3=${o3.value}&trigv=${trigv.value}&mute=${mute.checked?1:0}&latch=${latch.checked?1:0}`;
+  let r=await fetch(q); document.getElementById('cmsg').textContent='Saved: '+await r.text();
+}
+async function autoZero(){
+  let r=await fetch('/cal_zero'); let d=await r.json();
+  cb.value=d.bias; document.getElementById('cmsg').textContent='Zero Bias: '+d.bias;
+}
+async function resetHi(){ await fetch('/reset_hi'); }
+async function measureL(){
+  let r=await fetch('/lc?cap='+document.getElementById('lcap').value);
+  let d=await r.json();
+  document.getElementById('lres').textContent=`L: ${d.l_uh.toFixed(2)} uH (${d.hz} Hz)`;
+}
+async function tick(){
+  if(!paused && tab<4 && !inflight){
+    inflight=true;
+    try{
+      let url=tab===0?'/scope':(tab===1?'/ring?p='+document.getElementById('ph').value:(tab===2?'/highest':'/uh'));
+      let d=await (await fetch(url)).json();
+      document.getElementById('sSpikes').textContent=`${d.spikes} (L:${d.lspikes})`;
+      document.getElementById('sDt').textContent=d.dt_us.toFixed(1)+' us';
+      document.getElementById('sBat').textContent=`${d.bat_pct}% (${d.bat_v.toFixed(2)}V)`;
+      document.getElementById('rng').textContent='AUTO RANGE: ±'+d.fs_v+'V';
+      document.getElementById('al').style.display=d.al?'block':'none';
+      let zTxt=d.zoom_us>=1000?(d.zoom_us/1000).toFixed(1)+' ms':d.zoom_us+' us';
+      document.getElementById('info').textContent=`Scale: ±${d.fs_v}V | Timebase: ${zTxt} | Max Peak: ${d.max_pk.toFixed(1)}V (CH${d.max_ch})`;
+      drawGrid(d.fs_v,d.zoom_us,ctx.canvas.width,ctx.canvas.height);
+      if(tab===0){
+        drawWave(d.c1,'#ff4d4d',d.fs_v,ctx.canvas.width,ctx.canvas.height);
+        drawWave(d.c2,'#ffd11a',d.fs_v,ctx.canvas.width,ctx.canvas.height);
+        drawWave(d.c3,'#3399ff',d.fs_v,ctx.canvas.width,ctx.canvas.height);
+        document.getElementById('met').innerHTML=
+          `<div>CH1: ${d.m1[0].toFixed(1)}V RMS | ${d.m1[2]} Hz | Hold: ${d.pk[0].toFixed(1)}V</div>`+
+          `<div>CH2: ${d.m2[0].toFixed(1)}V RMS | ${d.m2[2]} Hz | Hold: ${d.pk[1].toFixed(1)}V</div>`+
+          `<div>CH3: ${d.m3[0].toFixed(1)}V RMS | ${d.m3[2]} Hz | Hold: ${d.pk[2].toFixed(1)}V</div>`;
+      } else if(tab===1){
+        drawWave(d.raw,'#777',d.fs_v,ctx.canvas.width,ctx.canvas.height);
+        drawWave(d.ac,'#00ffaa',d.fs_v/4,ctx.canvas.width,ctx.canvas.height);
+      } else if(tab===2){
+        drawWave(d.raw,'#ff884d',d.fs_v,ctx.canvas.width,ctx.canvas.height);
+      } else if(tab===3){
+        drawWave(d.u,'#c678ff',d.fs_v,ctx.canvas.width,ctx.canvas.height);
+      }
+    }catch(e){}
+    inflight=false;
+  }
+  setTimeout(tick,350);
+}
+tick();
+</script></body></html>
+)rawliteral";
+
+const char* otaPage = "<h2>ESP32-S3 OTA Update</h2><form method='POST' action='/update' enctype='multipart/form-data'><input type='file' name='update' accept='.bin'><br><br><input type='submit' value='Upload'></form>";
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_ALERT, OUTPUT); digitalWrite(PIN_ALERT, LOW);
+  pinMode(PIN_RANGE, INPUT);
+  pinMode(PIN_LC_OUT, OUTPUT); digitalWrite(PIN_LC_OUT, LOW);
+  pinMode(PIN_LC_IN, INPUT);
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+  loadConfig();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.config(local_IP, gateway, subnet);
+  WiFi.begin(ssid, password);
+
+  unsigned long startMs = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - startMs) < 6000) delay(250);
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAPConfig(local_IP, gateway, subnet);
+    WiFi.softAP("ESP32S3_Scope_AP", "12345678");
+    apFallbackActive = true;
+  }
+
+  server.on("/", HTTP_GET, []() { server.send(200, "text/html", scopePage); });
+
+  server.on("/scope", HTTP_GET, []() {
+    captureScope(currentRange == RNG_700V);
+    float bv = 0; int bp = readBatteryPercent(bv);
+    char hdr[360];
+    snprintf(hdr, sizeof(hdr),
+             "{\"fs_v\":%.1f,\"al\":%d,\"spikes\":%lu,\"lspikes\":%lu,\"dt_us\":%.1f,\"zoom_us\":%lu,"
+             "\"bat_pct\":%d,\"bat_v\":%.2f,\"max_pk\":%.1f,\"max_ch\":%d,\"pk\":[%.1f,%.1f,%.1f],"
+             "\"m1\":[%.1f,%.1f,%d],\"m2\":[%.1f,%.1f,%d],\"m3\":[%.1f,%.1f,%d],\"c1\":",
+             dynamicFullScaleV, alertActive ? 1 : 0, (unsigned long)sessionSpikes, (unsigned long)lifetimeSpikes,
+             uhDeadUs, (unsigned long)scopeDurUs, bp, bv, maxPeakOverallV, maxPeakCh,
+             peakHoldV[0], peakHoldV[1], peakHoldV[2], rms1, vpp1, hz1, rms2, vpp2, hz2, rms3, vpp3, hz3);
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "application/json", "");
+    server.sendContent(hdr);
+    sendIntArrayChunked(buf1, SAMPLES);
+    server.sendContent(",\"c2\":");
+    sendIntArrayChunked(buf2, SAMPLES);
+    server.sendContent(",\"c3\":");
+    sendIntArrayChunked(buf3, SAMPLES);
+    server.sendContent("}");
+  });
+
+  server.on("/ring", HTTP_GET, []() {
+    int ch = server.hasArg("p") ? constrain(server.arg("p").toInt(), 0, 2) : 0;
+    captureRing(ch);
+    float bv = 0; int bp = readBatteryPercent(bv);
+    char hdr[260];
+    snprintf(hdr, sizeof(hdr),
+             "{\"fs_v\":%.1f,\"al\":%d,\"spikes\":%lu,\"lspikes\":%lu,\"dt_us\":%.1f,\"zoom_us\":%lu,"
+             "\"bat_pct\":%d,\"bat_v\":%.2f,\"max_pk\":%.1f,\"max_ch\":%d,\"raw\":",
+             dynamicFullScaleV, alertActive ? 1 : 0, (unsigned long)sessionSpikes, (unsigned long)lifetimeSpikes,
+             uhDeadUs, (unsigned long)ringDurUs, bp, bv, maxPeakOverallV, maxPeakCh);
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "application/json", "");
+    server.sendContent(hdr);
+    sendIntArrayChunked(ringRaw, SAMPLES);
+    server.sendContent(",\"ac\":");
+    sendIntArrayChunked(ringAC, SAMPLES);
+    server.sendContent("}");
+  });
+
+  server.on("/highest", HTTP_GET, []() {
+    float bv = 0; int bp = readBatteryPercent(bv);
+    char hdr[260];
+    snprintf(hdr, sizeof(hdr),
+             "{\"fs_v\":%.1f,\"al\":%d,\"spikes\":%lu,\"lspikes\":%lu,\"dt_us\":%.1f,\"zoom_us\":%lu,"
+             "\"bat_pct\":%d,\"bat_v\":%.2f,\"max_pk\":%.1f,\"max_ch\":%d,\"raw\":",
+             dynamicFullScaleV, alertActive ? 1 : 0, (unsigned long)sessionSpikes, (unsigned long)lifetimeSpikes,
+             uhDeadUs, (unsigned long)hiDurUs, bp, bv, maxPeakOverallV, maxPeakCh);
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "application/json", "");
+    server.sendContent(hdr);
+    sendIntArrayChunked(hiRaw, SAMPLES);
+    server.sendContent("}");
+  });
+
+  server.on("/uh", HTTP_GET, []() {
+    captureUHGate();
+    float bv = 0; int bp = readBatteryPercent(bv);
+    char hdr[260];
+    snprintf(hdr, sizeof(hdr),
+             "{\"fs_v\":%.1f,\"al\":%d,\"spikes\":%lu,\"lspikes\":%lu,\"dt_us\":%.1f,\"zoom_us\":%lu,"
+             "\"bat_pct\":%d,\"bat_v\":%.2f,\"max_pk\":%.1f,\"max_ch\":%d,\"u\":",
+             dynamicFullScaleV, alertActive ? 1 : 0, (unsigned long)sessionSpikes, (unsigned long)lifetimeSpikes,
+             uhDeadUs, (unsigned long)uhDurUs, bp, bv, maxPeakOverallV, maxPeakCh);
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "application/json", "");
+    server.sendContent(hdr);
+    sendIntArrayChunked(uhBuf, SAMPLES);
+    server.sendContent("}");
+  });
+
+  server.on("/lc", HTTP_GET, []() {
+    float capNf = server.hasArg("cap") ? max(0.1f, server.arg("cap").toFloat()) : calCapNf;
+    calCapNf = capNf;
+    digitalWrite(PIN_LC_OUT, HIGH);
+    delayMicroseconds(200);
+    digitalWrite(PIN_LC_OUT, LOW);
+    unsigned long hiUs = pulseIn(PIN_LC_IN, HIGH, 20000);
+    unsigned long loUs = pulseIn(PIN_LC_IN, LOW, 20000);
+    unsigned long perUs = hiUs + loUs;
+    float hz = (perUs > 0) ? (1000000.0f / perUs) : 0.0f;
+    float lUh = 0.0f;
+    if (hz > 1.0f) {
+      float cF = capNf * 1e-9f;
+      float w = 2.0f * (float)M_PI * hz;
+      lUh = (1.0f / (w * w * cF)) * 1e6f;
+    }
+    char buf[128];
+    snprintf(buf, sizeof(buf), "{\"hz\":%.1f,\"l_uh\":%.3f}", hz, lUh);
+    server.send(200, "application/json", buf);
+  });
+
+  server.on("/cal", HTTP_GET, []() {
+    char buf[260];
+    snprintf(buf, sizeof(buf),
+             "{\"bias\":%.4f,\"shigh\":%.2f,\"slow\":%.3f,\"g1\":%.4f,\"o1\":%.3f,\"g2\":%.4f,\"o2\":%.3f,\"g3\":%.4f,\"o3\":%.3f,\"trigv\":%.1f,\"mute\":%d,\"latch\":%d}",
+             calBias, calScaleHigh, calScaleLow,
+             calCh[0].gain, calCh[0].offset, calCh[1].gain, calCh[1].offset, calCh[2].gain, calCh[2].offset,
+             trigThresholdV, buzzerMuted ? 1 : 0, latchAlert ? 1 : 0);
+    server.send(200, "application/json", buf);
+  });
+
+  server.on("/cal_set", HTTP_GET, []() {
+    if (server.hasArg("b"))     calBias        = server.arg("b").toFloat();
+    if (server.hasArg("sh"))    calScaleHigh   = server.arg("sh").toFloat();
+    if (server.hasArg("sl"))    calScaleLow    = server.arg("sl").toFloat();
+    if (server.hasArg("g1"))    calCh[0].gain  = server.arg("g1").toFloat();
+    if (server.hasArg("o1"))    calCh[0].offset= server.arg("o1").toFloat();
+    if (server.hasArg("g2"))    calCh[1].gain  = server.arg("g2").toFloat();
+    if (server.hasArg("o2"))    calCh[1].offset= server.arg("o2").toFloat();
+    if (server.hasArg("g3"))    calCh[2].gain  = server.arg("g3").toFloat();
+    if (server.hasArg("o3"))    calCh[2].offset= server.arg("o3").toFloat();
+    if (server.hasArg("trigv")) trigThresholdV = server.arg("trigv").toFloat();
+    if (server.hasArg("mute"))  buzzerMuted    = (server.arg("mute").toInt() != 0);
+    if (server.hasArg("latch")) latchAlert     = (server.arg("latch").toInt() != 0);
+    saveConfig();
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/cal_zero", HTTP_GET, []() {
+    long totalMv = 0;
+    for (int i = 0; i < 64; i++) {
+      totalMv += analogReadMilliVolts(PIN_CH1) + analogReadMilliVolts(PIN_CH2) + analogReadMilliVolts(PIN_CH3);
+      delayMicroseconds(50);
+    }
+    calBias = (totalMv / 192.0f) / 1000.0f;
+    saveConfig();
+    char buf[64];
+    snprintf(buf, sizeof(buf), "{\"bias\":%.4f}", calBias);
+    server.send(200, "application/json", buf);
+  });
+
+  server.on("/reset_hi", HTTP_GET, []() {
+    resetHighestData();
+    alertActive = false;
+    digitalWrite(PIN_ALERT, LOW);
+    saveConfig();
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/csv", HTTP_GET, []() {
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "text/csv", "");
+    server.sendContent("sample,ch1_mv,ch2_mv,ch3_mv\r\n");
+    char line[96];
+    for (int i = 0; i < SAMPLES; i++) {
+      int n = snprintf(line, sizeof(line), "%d,%ld,%ld,%ld\r\n", i, (long)buf1[i], (long)buf2[i], (long)buf3[i]);
+      server.sendContent(line, n);
+    }
+  });
+
+  server.on("/update", HTTP_POST, []() {
+    bool ok = !Update.hasError() && !otaAbortFlag;
+    server.send(ok ? 200 : 500, "text/plain", ok ? "OK! Restarting..." : "FAIL");
+    if (ok) { delay(500); ESP.restart(); }
+  }, []() {
+    HTTPUpload& upload = server.upload();
+    if (upload.status == UPLOAD_FILE_START) {
+      otaAbortFlag = false;
+      if (!Update.begin(UPDATE_SIZE_UNKNOWN)) otaAbortFlag = true;
+    } else if (upload.status == UPLOAD_FILE_WRITE) {
+      if (!otaAbortFlag && Update.write(upload.buf, upload.currentSize) != upload.currentSize) otaAbortFlag = true;
+    } else if (upload.status == UPLOAD_FILE_END) {
+      if (!otaAbortFlag && !Update.end(true)) otaAbortFlag = true;
+    }
+  });
+
+  server.on("/ota", HTTP_GET, []() { server.send(200, "text/html", otaPage); });
+  server.begin();
+}
+
+void loop() {
+  updateAlertState();
+  server.handleClient();
+}
